@@ -1,3 +1,4 @@
+- Added signed URL support to the storage emulator (#3400). The emulator now supports generating and validating signed URLs via a new endpoint `POST /storage/v1/b/:bucketId/o/:objectId/signedUrl`, enabling local development with applications that use direct client uploads via signed URLs.
 - Fixed regression where v2 functions sharing the same source triggered separate builds instead of reusing builds (#9685)
 - Updated TypeScript templates for `ext:dev:init` to fix build failures (#9524)
 - Fixed a bug when `firebase emulators:start` incorrectly deletes discovery file of another emulator process (#9672)

@@ -17,6 +17,65 @@ import { Upload, UploadNotActiveError } from "../upload";
 import { ForbiddenError, NotFoundError } from "../errors";
 import { reqBodyToBuffer } from "../../shared/request";
 import type { Query } from "express-serve-static-core";
+import {
+  signedUrlManager,
+  SignedUrlMethod,
+  MAX_EXPIRES_IN_SECONDS,
+  MIN_EXPIRES_IN_SECONDS,
+} from "../signed-urls";
+
+/**
+ * Result of signed URL validation.
+ */
+interface SignedUrlAuthResult {
+  /** true if valid signed URL, false if invalid, null if not a signed URL request */
+  authorized: boolean | null;
+  /** Error message if authorized is false */
+  error?: string;
+  /** Content type from the token (for PUT validation) */
+  contentType?: string;
+}
+
+/**
+ * Validates signed URL authorization for a request.
+ *
+ * @param req Express request object
+ * @param bucketId the bucket being accessed
+ * @param objectId the decoded object path being accessed
+ * @param method the HTTP method being used
+ * @return authorization result
+ */
+function validateSignedUrlAuth(
+  req: Request,
+  bucketId: string,
+  objectId: string,
+  method: string,
+): SignedUrlAuthResult {
+  const query = req.query as Record<string, unknown>;
+
+  // Check if this is a signed URL request
+  if (!signedUrlManager.isSignedUrlRequest(query)) {
+    return { authorized: null }; // Not a signed URL, use normal auth
+  }
+
+  const signature = query["X-Goog-Signature"] as string | undefined;
+  const token = signedUrlManager.extractToken(signature);
+
+  if (!token) {
+    return { authorized: false, error: "Invalid signature format" };
+  }
+
+  const validation = signedUrlManager.validateToken(token, bucketId, objectId, method);
+
+  if (!validation.valid) {
+    return { authorized: false, error: validation.error };
+  }
+
+  return {
+    authorized: true,
+    contentType: validation.token?.contentType,
+  };
+}
 
 export function createCloudEndpoints(emulator: StorageEmulator): Router {
   // eslint-disable-next-line new-cap
@@ -91,11 +150,21 @@ export function createCloudEndpoints(emulator: StorageEmulator): Router {
       "/storage/v1/b/:bucketId/o/:objectId",
     ],
     async (req, res) => {
+      const decodedObjectId = decodeURIComponent(req.params.objectId);
+
+      // Check for signed URL authorization
+      const signedAuth = validateSignedUrlAuth(req, req.params.bucketId, decodedObjectId, "GET");
+      if (signedAuth.authorized === false) {
+        return res.status(403).json({
+          error: { code: 403, message: signedAuth.error },
+        });
+      }
+
       let getObjectResponse: GetObjectResponse;
       try {
         getObjectResponse = await adminStorageLayer.getObject({
           bucketId: req.params.bucketId,
-          decodedObjectId: req.params.objectId,
+          decodedObjectId: decodedObjectId,
         });
       } catch (err) {
         if (err instanceof NotFoundError) {
@@ -163,10 +232,20 @@ export function createCloudEndpoints(emulator: StorageEmulator): Router {
   gcloudStorageAPI.delete(
     ["/b/:bucketId/o/:objectId", "/storage/v1/b/:bucketId/o/:objectId"],
     async (req, res) => {
+      const decodedObjectId = decodeURIComponent(req.params.objectId);
+
+      // Check for signed URL authorization
+      const signedAuth = validateSignedUrlAuth(req, req.params.bucketId, decodedObjectId, "DELETE");
+      if (signedAuth.authorized === false) {
+        return res.status(403).json({
+          error: { code: 403, message: signedAuth.error },
+        });
+      }
+
       try {
         await adminStorageLayer.deleteObject({
           bucketId: req.params.bucketId,
-          decodedObjectId: req.params.objectId,
+          decodedObjectId: decodedObjectId,
         });
       } catch (err) {
         if (err instanceof NotFoundError) {
@@ -178,6 +257,69 @@ export function createCloudEndpoints(emulator: StorageEmulator): Router {
         throw err;
       }
       return res.sendStatus(204);
+    },
+  );
+
+  /**
+   * PUT /storage/v1/b/:bucketId/o/:objectId
+   *
+   * Handle direct uploads via signed URLs.
+   * This endpoint allows uploading files using a signed URL with PUT method.
+   */
+  gcloudStorageAPI.put(
+    ["/b/:bucketId/o/:objectId", "/storage/v1/b/:bucketId/o/:objectId"],
+    async (req, res) => {
+      const decodedObjectId = decodeURIComponent(req.params.objectId);
+
+      // Check for signed URL authorization
+      const signedAuth = validateSignedUrlAuth(req, req.params.bucketId, decodedObjectId, "PUT");
+
+      // This endpoint only handles signed URL uploads
+      if (signedAuth.authorized === null) {
+        // Not a signed URL request, fall through to 501 (not implemented for direct PUT)
+        return res.status(400).json({
+          error: {
+            code: 400,
+            message: "Direct PUT uploads require a signed URL. Use POST for regular uploads.",
+          },
+        });
+      }
+
+      if (signedAuth.authorized === false) {
+        return res.status(403).json({
+          error: { code: 403, message: signedAuth.error },
+        });
+      }
+
+      // Validate content-type if specified in the token
+      const requestContentType = req.header("content-type");
+      if (signedAuth.contentType && requestContentType !== signedAuth.contentType) {
+        return res.status(400).json({
+          error: {
+            code: 400,
+            message: `Content-Type mismatch. Expected: ${signedAuth.contentType}, Got: ${requestContentType}`,
+          },
+        });
+      }
+
+      // Upload the object
+      const upload = uploadService.mediaUpload({
+        bucketId: req.params.bucketId,
+        objectId: decodedObjectId,
+        dataRaw: await reqBodyToBuffer(req),
+        authorization: "Bearer owner", // Signed URL already validated
+      });
+
+      let metadata: StoredFileMetadata;
+      try {
+        metadata = await adminStorageLayer.uploadObject(upload);
+      } catch (err) {
+        if (err instanceof ForbiddenError) {
+          return res.sendStatus(403);
+        }
+        throw err;
+      }
+      return res.json(new CloudStorageObjectMetadata(metadata));
     },
   );
 
@@ -350,11 +492,21 @@ export function createCloudEndpoints(emulator: StorageEmulator): Router {
   });
 
   gcloudStorageAPI.get("/:bucketId/:objectId(**)", async (req, res) => {
+    const decodedObjectId = decodeURIComponent(req.params.objectId);
+
+    // Check for signed URL authorization
+    const signedAuth = validateSignedUrlAuth(req, req.params.bucketId, decodedObjectId, "GET");
+    if (signedAuth.authorized === false) {
+      return res.status(403).json({
+        error: { code: 403, message: signedAuth.error },
+      });
+    }
+
     let getObjectResponse: GetObjectResponse;
     try {
       getObjectResponse = await adminStorageLayer.getObject({
         bucketId: req.params.bucketId,
-        decodedObjectId: req.params.objectId,
+        decodedObjectId: decodedObjectId,
       });
     } catch (err) {
       if (err instanceof NotFoundError) {
@@ -416,6 +568,95 @@ export function createCloudEndpoints(emulator: StorageEmulator): Router {
       } else {
         return next();
       }
+    },
+  );
+
+  /**
+   * POST /storage/v1/b/:bucketId/o/:objectId/signedUrl
+   *
+   * Custom emulator endpoint for generating signed URLs.
+   * This is not part of the real GCS API - it's an emulator convenience
+   * that allows local development with applications using signed URLs.
+   *
+   * Request body:
+   * {
+   *   "method": "GET" | "PUT" | "DELETE",
+   *   "expiresIn": number (seconds, 1 to 604800),
+   *   "contentType": string (optional, for PUT)
+   * }
+   *
+   * Response:
+   * {
+   *   "signedUrl": string,
+   *   "expiresAt": number (unix timestamp ms)
+   * }
+   */
+  gcloudStorageAPI.post(
+    "/storage/v1/b/:bucketId/o/:objectId/signedUrl",
+    async (req: Request, res: Response) => {
+      const { bucketId, objectId } = req.params;
+      const { method, expiresIn, contentType } = req.body as {
+        method?: string;
+        expiresIn?: number | string;
+        contentType?: string;
+      };
+
+      // Validate method
+      const normalizedMethod = (method || "GET").toUpperCase();
+      if (!["GET", "PUT", "DELETE"].includes(normalizedMethod)) {
+        return res.status(400).json({
+          error: {
+            code: 400,
+            message: `Invalid method: ${method}. Must be GET, PUT, or DELETE`,
+          },
+        });
+      }
+
+      // Validate expiration
+      const expiresInSeconds =
+        typeof expiresIn === "string" ? parseInt(expiresIn, 10) : expiresIn ?? 3600;
+      if (isNaN(expiresInSeconds) || expiresInSeconds < MIN_EXPIRES_IN_SECONDS) {
+        return res.status(400).json({
+          error: {
+            code: 400,
+            message: `expiresIn must be at least ${MIN_EXPIRES_IN_SECONDS} second`,
+          },
+        });
+      }
+      if (expiresInSeconds > MAX_EXPIRES_IN_SECONDS) {
+        return res.status(400).json({
+          error: {
+            code: 400,
+            message: `expiresIn cannot exceed ${MAX_EXPIRES_IN_SECONDS} (7 days)`,
+          },
+        });
+      }
+
+      // Decode object ID (comes URL-encoded from path)
+      const decodedObjectId = decodeURIComponent(objectId);
+
+      // Generate token
+      const token = signedUrlManager.generateToken(
+        bucketId,
+        decodedObjectId,
+        normalizedMethod as SignedUrlMethod,
+        expiresInSeconds,
+        contentType,
+      );
+
+      // Build URL using request host
+      const emulatorUrl = EmulatorRegistry.url(Emulators.STORAGE, req);
+      const signedUrl = signedUrlManager.buildSignedUrl(
+        emulatorUrl.origin,
+        bucketId,
+        decodedObjectId,
+        token,
+      );
+
+      return res.json({
+        signedUrl,
+        expiresAt: token.expiresAt,
+      });
     },
   );
 
